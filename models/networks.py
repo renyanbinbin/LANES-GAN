@@ -781,6 +781,8 @@ class NoiseEstimationAndSuppressionModule(nn.Module):
     def forward(self, feature_map):
         # 1. 噪声估计
         noise_guidance = self.noise_estimator(feature_map)  # 输出 0-1 的噪声引导图
+        noise_guidance = torch.clamp(noise_guidance, min=0.01, max=0.99)  #添加这一行
+
 
         # 2. 自适应抑制
         # 这里的逻辑是：通过 adaptive_filter 处理特征图，然后用 noise_guidance 来“调制”它
