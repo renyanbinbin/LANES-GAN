@@ -1164,7 +1164,7 @@ class Unet_resize_conv(nn.Module):
             # gray = F.upsample(gray, scale_factor=2, mode='bilinear') # 移除
 
         # ⭐ MODIFIED: Now only return the final output tensor
-        return output
+        return output, self.all_noise_guidance
 
 
 class DnCNN(nn.Module):
