@@ -37,6 +37,10 @@ class TrainOptions(BaseOptions):
         self.parser.add_argument('--lambda_noise_dark', type=float, default=0.0,
                                  help='weight for dark area noise penalty (set to 0 to disable)')
 
+        # ⭐⭐ NEW: 添加 lambda_NTD 参数
+        self.parser.add_argument('--lambda_NTD', type=float, default=1.0,
+                                 help='weight for NTD module loss (set to 0 to disable)')
+
         self.isTrain = True
         # 注意：这里不需要 return parser，因为 BaseOptions.initialize 也没有返回 parser
         # 而是直接修改了 self.parser

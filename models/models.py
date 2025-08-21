@@ -17,8 +17,8 @@ def create_model(opt):
         model = PairModel()
     elif opt.model == 'single':
         # assert(opt.dataset_mode == 'unaligned')
-        from .single_model import SingleModel
-        model = SingleModel()
+        from .single_model import SingleGANModel # HSJ
+        model = SingleGANModel()
     elif opt.model == 'temp':
         # assert(opt.dataset_mode == 'unaligned')
         from .temp_model import TempModel

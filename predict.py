@@ -8,6 +8,7 @@ from util.visualizer import Visualizer
 from util import html
 import torch # 导入 torch 模块，用于检查 CUDA 可用性
 
+
 # ⭐ 关键修改：将所有主程序逻辑放入此 if __name__ == '__main__': 块
 if __name__ == '__main__':
     opt = TestOptions().parse()

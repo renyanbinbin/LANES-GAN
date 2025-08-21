@@ -9,6 +9,10 @@ class BaseOptions():
         self.initialized = False
 
     def initialize(self):
+        # neww
+        self.parser.add_argument('--debug', action='store_true', help='enable debug mode')
+
+
         self.parser.add_argument('--dataroot', required=True, help='path to images (should have subfolders trainA, trainB, valA, valB, etc)')
         self.parser.add_argument('--batchSize', type=int, default=1, help='input batch size')
         self.parser.add_argument('--loadSize', type=int, default=286, help='scale images to this size')
