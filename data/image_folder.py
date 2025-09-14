@@ -24,6 +24,7 @@ def is_image_file(filename):
 def make_dataset(dir):
     images = []
     # --- 添加调试信息 ---
+    dir = os.path.normpath(dir)
     print(f"DEBUG (make_dataset): 正在检查的目录是: '{dir}'")
     # --- 调试信息结束 ---
     assert os.path.isdir(dir), '%s is not a valid directory' % dir
@@ -40,6 +41,8 @@ def store_dataset(dir):
     images = []
     all_path = []
     # --- 添加调试信息 ---
+    dir = os.path.normpath(dir)
+
     print(f"DEBUG (store_dataset): 正在检查的目录是: '{dir}'")
     # --- 调试信息结束 ---
     assert os.path.isdir(dir), '%s is not a valid directory' % dir
@@ -48,11 +51,11 @@ def store_dataset(dir):
         for fname in fnames:
             if is_image_file(fname):
                 path = os.path.join(root, fname)
-                img = Image.open(path).convert('RGB')
-                images.append(img)
+                # img = Image.open(path).convert('RGB')
+                # images.append(img)
                 all_path.append(path)
 
-    return images, all_path
+    return all_path
 
 
 def default_loader(path):

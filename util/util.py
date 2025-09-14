@@ -297,3 +297,11 @@ def weights_init(init_type='gaussian'):
                 init.constant_(m.bias.data, 0.0)  # 使用 init.constant_
 
     return init_fun
+def set_requires_grad(nets, requires_grad=False):
+    """Set requires_grad=False for all the networks to avoid unnecessary computations"""
+    if not isinstance(nets, list):
+        nets = [nets]
+    for net in nets:
+        if net is not None:
+            for param in net.parameters():
+                param.requires_grad = requires_grad

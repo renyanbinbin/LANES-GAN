@@ -10,6 +10,8 @@ class Visualizer():
     def __init__(self, opt):
         # self.opt = opt # 这一行通常是用来保存完整的opt对象，如果其他地方需要访问opt的更多属性，可以取消注释
         self.display_id = opt.display_id
+        self.plot_data = {'X': [], 'Y': [], 'legend': []}
+
         self.use_html = opt.isTrain and not opt.no_html
         self.win_size = opt.display_winsize
         self.name = opt.name
@@ -159,19 +161,23 @@ class Visualizer():
 
     # errors: dictionary of error labels and values
     def plot_current_errors(self, epoch, counter_ratio, opt, errors):
-        if not hasattr(self, 'plot_data'):
-            self.plot_data = {'X': [], 'Y': [], 'legend': list(errors.keys())}
+        # 如果 legend 没初始化，就用 errors 的 key 来初始化
+        if len(self.plot_data['legend']) == 0:
+            self.plot_data['legend'] = list(errors.keys())
+
         self.plot_data['X'].append(epoch + counter_ratio)
         self.plot_data['Y'].append([errors[k] for k in self.plot_data['legend']])
-        self.vis.line(
-            X=np.stack([np.array(self.plot_data['X'])] * len(self.plot_data['legend']), 1),
-            Y=np.array(self.plot_data['Y']),
-            opts={
-                'title': self.name + ' loss over time',
-                'legend': self.plot_data['legend'],
-                'xlabel': 'epoch',
-                'ylabel': 'loss'},
-            win=self.display_id)
+
+        if hasattr(self, 'vis'):  # 确保 visdom 存在
+            self.vis.line(
+                X=np.stack([np.array(self.plot_data['X'])] * len(self.plot_data['legend']), 1),
+                Y=np.array(self.plot_data['Y']),
+                opts={
+                    'title': self.name + ' loss over time',
+                    'legend': self.plot_data['legend'],
+                    'xlabel': 'epoch',
+                    'ylabel': 'loss'},
+                win=self.display_id)
 
     # errors: same format as |errors| of plotCurrentErrors
     def print_current_errors(self, epoch, i, errors, t):

@@ -16,9 +16,16 @@ def create_model(opt):
         from .Unet_L1 import PairModel
         model = PairModel()
     elif opt.model == 'single':
-        # assert(opt.dataset_mode == 'unaligned')
-        from .single_model import SingleModel
-        model = SingleModel()
+        # 允许三种 dataset_mode
+        assert(opt.dataset_mode in ['unaligned', 'unaligned_with_ir', 'single'])
+        # 兼容 SingleModel / SingleGANModel 两种写法
+        from . import single_model
+        if hasattr(single_model, "SingleGANModel"):
+            model = single_model.SingleGANModel()
+        elif hasattr(single_model, "SingleModel"):
+            model = single_model.SingleModel()
+        else:
+            raise ImportError("No valid model class found in single_model.py")
     elif opt.model == 'temp':
         # assert(opt.dataset_mode == 'unaligned')
         from .temp_model import TempModel
@@ -33,6 +40,8 @@ def create_model(opt):
         model = TestModel()
     else:
         raise ValueError("Model [%s] not recognized." % opt.model)
+
     model.initialize(opt)
     print("model [%s] was created" % (model.name()))
     return model
+

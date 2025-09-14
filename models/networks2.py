@@ -10,10 +10,7 @@ import numpy as np
 # from torch.utils.serialization import load_lua
 from lib.nn import SynchronizedBatchNorm2d as SynBN2d
 
-
-###############################################################################
 # Functions
-###############################################################################
 
 def pad_tensor(input):
     height_org, width_org = input.shape[2], input.shape[3]
@@ -159,15 +156,9 @@ def print_network(net):
     print('Total number of parameters: %d' % num_params)
 
 
-##############################################################################
 # Classes
-##############################################################################
 
 
-# Defines the GAN loss which uses either LSGAN or the regular GAN.
-# When LSGAN is used, it is basically same as MSELoss,
-# but it abstracts away the need to create the target label tensor
-# that has the same size as the input
 class GANLoss(nn.Module):
     def __init__(self, use_lsgan=True, target_real_label=1.0, target_fake_label=0.0,
                  tensor=torch.FloatTensor):
@@ -216,10 +207,6 @@ class DiscLossWGANGP():
         # DiscLossLS.initialize(self, opt, tensor)
         self.LAMBDA = 10
 
-    # def get_g_loss(self, net, realA, fakeB):
-    #     # First, G(A) should fake the discriminator
-    #     self.D_fake = net.forward(fakeB)
-    #     return -self.D_fake.mean()
 
     def calc_gradient_penalty(self, netD, real_data, fake_data):
         alpha = torch.rand(1, 1)
@@ -240,11 +227,6 @@ class DiscLossWGANGP():
         gradient_penalty = ((gradients.norm(2, dim=1) - 1) ** 2).mean() * self.LAMBDA
         return gradient_penalty
 
-
-# Defines the generator that consists of Resnet blocks between a few
-# downsampling/upsampling operations.
-# Code and idea originally from Justin Johnson's architecture.
-# https://github.com/jcjohnson/fast-neural-style/
 class ResnetGenerator(nn.Module):
     def __init__(self, input_nc, output_nc, ngf=64, norm_layer=nn.BatchNorm2d, use_dropout=False, n_blocks=6,
                  gpu_ids=[], padding_type='reflect'):
@@ -336,10 +318,6 @@ class ResnetBlock(nn.Module):
         return out
 
 
-# Defines the Unet generator.
-# |num_downs|: number of downsamplings in UNet. For example,
-# if |num_downs| == 7, image of size 128x128 will become of size 1x1
-# at the bottleneck
 class UnetGenerator(nn.Module):
     def __init__(self, input_nc, output_nc, num_downs, ngf=64,
                  norm_layer=nn.BatchNorm2d, use_dropout=False, gpu_ids=[], skip=False, opt=None):
@@ -349,17 +327,13 @@ class UnetGenerator(nn.Module):
         # currently support only input_nc == output_nc
         assert (input_nc == output_nc)
 
-        # ----------------------------------------------------------------------
-        # 修改点 1: 实例化 NoiseEstimationAndSuppressionModule
-        # 根据 UNet 结构，确定在哪些层引入噪声抑制模块。
-        # 你的 UNet 是从 ngf -> ngf*2 -> ngf*4 -> ngf*8 -> ngf*8 (num_downs-5次)
-        # 然后再 ngf*8 -> ngf*4 -> ngf*2 -> ngf -> output_nc (上采样)
-        # 通常，噪声抑制会用在较深的特征层，例如 ngf*4 和 ngf*8 对应的跳跃连接上。
-        # 注意：这里的 ngf 需要与 define_G 中传入的 ngf 参数一致。
-        # 如果 opt.use_noise_module 开启，才实例化模块，节省资源。
 
         self.noise_suppression_L3 = None
         self.noise_suppression_L4 = None
+
+        # 假设 conv3、conv4 处需要用 IR
+        self.ir_reduce_conv3 = nn.Conv2d(512, 256, kernel_size=1, stride=1, padding=0)
+        self.ir_reduce_conv4 = nn.Conv2d(512, 256, kernel_size=1, stride=1, padding=0)
 
         if self.opt and hasattr(self.opt, 'use_noise_module') and self.opt.use_noise_module:
             # L3 对应 ngf*4 通道的特征图
@@ -369,15 +343,8 @@ class UnetGenerator(nn.Module):
             if self.opt.debug_mode:  # 添加一个调试模式选项，方便打印信息
                 print(
                     f"NoiseEstimationAndSuppressionModule instantiated: L3 ({ngf * 4} channels), L4 ({ngf * 8} channels)")
-        # ----------------------------------------------------------------------
 
-        # construct unet structure
-        # 在这里，我们将噪声抑制模块作为参数传递给 UnetSkipConnectionBlock
-        # 这样 UnetSkipConnectionBlock 就可以在它的 forward 方法中，
-        # 根据当前层的特征通道数来决定使用哪个噪声模块。
 
-        # innermost block
-        # 注意：最内层通常不直接应用噪声抑制模块，因为它已经是最深层的特征。
         unet_block = UnetSkipConnectionBlock(ngf * 8, ngf * 8, norm_layer=norm_layer, innermost=True, opt=opt,
                                              noise_suppression_L3=self.noise_suppression_L3,
                                              noise_suppression_L4=self.noise_suppression_L4)
@@ -408,26 +375,19 @@ class UnetGenerator(nn.Module):
                                              noise_suppression_L4=self.noise_suppression_L4)
 
         if skip == True:
-            # 注意：SkipModule 可能会需要修改以适应新的 forward 签名
-            # 但 EnlightenGAN 的 UnetGenerator 默认 skip=False，所以通常不走这个分支
-            # 如果你未来要用 skip=True，需要检查 SkipModule.forward
+
             skipmodule = SkipModule(unet_block, opt)
             self.model = skipmodule
         else:
             self.model = unet_block
 
-    # ----------------------------------------------------------------------
     # 修改点 2: UnetGenerator 的 forward 方法签名
     # 修改点 3: UnetGenerator 的 forward 方法返回值
     def forward(self, input_image, gray_image):  # <--- 关键修改点：增加 gray_image 参数
         if self.gpu_ids and isinstance(input_image.data, torch.cuda.FloatTensor):
-            # DataParallel 需要将所有参数打包成一个元组
-            # self.model (UnetSkipConnectionBlock) 的 forward 方法也需要接受这两个参数
             output_fake_B, all_noise_guidance = nn.parallel.data_parallel(self.model, (input_image, gray_image),
                                                                           self.gpu_ids)
         else:
-            # 非 DataParallel 模式，直接调用 self.model 的 forward
-            # self.model 现在是一个 UnetSkipConnectionBlock 实例，它的 forward 方法会返回两个值
             output_fake_B, all_noise_guidance = self.model(input_image, gray_image)  # <--- 关键修改点：传递 gray_image, 接收两个返回值
 
         # UnetGenerator 最终返回生成图像和收集到的噪声引导字典
@@ -446,9 +406,6 @@ class SkipModule(nn.Module):
         return self.opt.skip * x + latent, latent
 
 
-# Defines the submodule with skip connection.
-# X -------------------identity---------------------- X
-#   |-- downsampling -- |submodule| -- upsampling --|
 class UnetSkipConnectionBlock(nn.Module):
     def __init__(self, outer_nc, inner_nc,
                  submodule=None, outermost=False, innermost=False, norm_layer=nn.BatchNorm2d, use_dropout=False,
@@ -464,11 +421,9 @@ class UnetSkipConnectionBlock(nn.Module):
         self.outer_nc = outer_nc  # <--- 存储 outer_nc
         self.inner_nc = inner_nc  # <--- 存储 inner_nc
 
-        # ----------------------------------------------------------------------
         # 修改点 2: 存储噪声抑制模块实例
         self.noise_suppression_L3 = noise_suppression_L3
         self.noise_suppression_L4 = noise_suppression_L4
-        # ----------------------------------------------------------------------
 
         # Determine if bias is needed for Conv layers based on norm_layer
         if type(norm_layer) == functools.partial:
@@ -476,9 +431,6 @@ class UnetSkipConnectionBlock(nn.Module):
         else:
             use_bias = norm_layer == nn.InstanceNorm2d
 
-        # Define individual layers for clarity and to allow manual control in forward
-        # We define them as attributes here, and build Sequential models later if needed,
-        # or call them individually in forward.
 
         # Downsampling path for this block
         downconv = nn.Conv2d(outer_nc, inner_nc, kernel_size=4, stride=2, padding=1, bias=use_bias)
@@ -487,12 +439,7 @@ class UnetSkipConnectionBlock(nn.Module):
 
         # Upsampling path for this block
         uprelu = nn.ReLU(True)
-        # Note: upconv input channels depend on whether it's innermost or not.
-        # It's inner_nc for innermost, and inner_nc * 2 for others (due to skip connection concatenation).
-        # We will handle this logic in the forward method or build these layers specifically.
 
-        # Reconstruct down_layers and up_layers as nn.Sequential
-        # This allows us to manipulate the data flow between them in forward()
         if outermost:
             self.down_layers = nn.Sequential(downconv)
             # The upconv for outermost: input is inner_nc*2, output is outer_nc
@@ -512,9 +459,7 @@ class UnetSkipConnectionBlock(nn.Module):
 
         # No self.model = nn.Sequential(*model) here. We will manually control the flow in forward.
 
-    # ----------------------------------------------------------------------
-    # 修改点 3: UnetSkipConnectionBlock 的 forward 方法签名
-    # 必须接收 gray_image，并传递给 submodule
+
     def forward(self, x, gray_image):  # <--- 关键修改点
         all_noise_guidance = {}  # 初始化一个字典，用于收集本层及子模块的噪声引导图
 
@@ -522,12 +467,7 @@ class UnetSkipConnectionBlock(nn.Module):
         down_feature = self.down_layers(x)
 
         if self.outermost:
-            # Outermost block: x is the original input_image.
-            # down_feature (ngf channels) is the result of the first downsampling.
-            # This 'down_feature' is passed to the rest of the UNet (submodule).
-            # It also serves as the skip connection for the final concatenation.
 
-            # Recursively call the submodule with the down_feature and gray_image
             submodule_output_feature, sub_module_noise_guidance = self.submodule(down_feature, gray_image)
             all_noise_guidance.update(sub_module_noise_guidance)  # Aggregate noise guidance from inner blocks
 
@@ -535,15 +475,9 @@ class UnetSkipConnectionBlock(nn.Module):
             # Both are expected to be `inner_nc` (ngf) channels, resulting in `inner_nc * 2` for upconv
             combined_feature = torch.cat([down_feature, submodule_output_feature], 1)
 
-            # Upsampling path for outermost block: uprelu, upconv, Tanh
             up_output = self.upconv(self.up_final_activation(combined_feature))  # Apply Tanh after upconv
 
-            # Note: The original code's Tanh was `up = [uprelu, upconv, nn.Tanh()]`.
-            # If `self.upconv` is only the conv layer, then `uprelu` needs to be applied before `upconv`.
-            # Let's make it clearer:
             final_output = self.up_final_activation(self.upconv(self.up_final_activation(combined_feature)))
-            # No, this is incorrect. The `uprelu` should be before upconv.
-            # Original: up = [uprelu, upconv, nn.Tanh()] -> means uprelu(input) -> upconv(result) -> tanh(result)
             final_output = self.up_final_activation(
                 self.upconv(nn.ReLU(True)(combined_feature)))  # Re-instantiate uprelu here to match original
             # OR, if `uprelu` is always ReLU(True), then better to use `F.relu`
@@ -551,38 +485,22 @@ class UnetSkipConnectionBlock(nn.Module):
             return final_output, all_noise_guidance
 
         elif self.innermost:
-            # Innermost block (bottleneck): x is input feature map
-            # down_feature is already processed by `self.down_layers` (downrelu, downconv)
-
-            # No submodule to call. This is the deepest point.
-
-            # Upsampling path for innermost block: uprelu, upconv, upnorm
-            # The upconv for innermost expects `inner_nc` input channels, which `down_feature` has.
             up_output = self.upconv(nn.ReLU(True)(down_feature))  # Apply uprelu
             final_output = self.up_norm(up_output)  # Apply upnorm if opt.use_norm == 1
 
-            # Innermost block does not apply noise suppression nor collects from submodules
             return final_output, {}  # Returns empty guidance dict
 
         else:
-            # Intermediate blocks: x is input feature map (from previous downconv)
-
-            # 1. `down_feature` (current encoder feature, also for skip connection) is already computed.
-
-            # 2. Recursively call submodule with `down_feature` and `gray_image`
             submodule_output_feature, sub_module_noise_guidance = self.submodule(down_feature, gray_image)
             all_noise_guidance.update(sub_module_noise_guidance)  # Aggregate noise guidance from inner blocks
 
-            # 3. Apply NoiseEstimationAndSuppressionModule on the skip connection (`down_feature`)
             processed_skip_feature = down_feature  # Default: no processing
             current_level_noise_guidance = {}  # For this level's noise map
 
             if self.opt and hasattr(self.opt, 'use_noise_module') and self.opt.use_noise_module \
                     and hasattr(self.opt, 'lambda_noise_dark') and self.opt.lambda_noise_dark > 0:
 
-                # Determine which noise module to use based on current block's `inner_nc` (which is outer_nc for next block)
-                # The skip connection `down_feature` has `inner_nc` channels.
-                # L3 is ngf*4, L4 is ngf*8 (these are 'inner_nc' of the block)
+
                 if self.inner_nc == self.opt.ngf * 4:  # This block is at the ngf*4 to ngf*8 transition, its skip has ngf*4 channels
                     if self.noise_suppression_L3 is not None:
                         processed_skip_feature, current_level_noise_guidance['L3'] = \

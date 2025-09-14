@@ -735,7 +735,7 @@ class Unet_resize_conv(nn.Module):
             self.bn6_2 = SynBN2d(256) if self.opt.syn_norm else nn.BatchNorm2d(256)
 
         # self.deconv5 = nn.ConvTranspose2d(512, 256, 2, stride=2)
-        self.deconv5 = nn.Conv2d(512, 256, 3, padding=p)
+        # self.deconv5 = nn.Conv2d(512, 256, 3, padding=p)
         self.conv6_1 = nn.Conv2d(512, 256, 3, padding=p)
         self.LReLU6_1 = nn.LeakyReLU(0.2, inplace=True)
         if self.opt.use_norm == 1:
@@ -838,6 +838,8 @@ class Unet_resize_conv(nn.Module):
             conv5 = self.bn5_2(self.LReLU5_2(self.conv5_2(x)))
 
             conv5 = F.upsample(conv5, scale_factor=2, mode='bilinear')
+            conv5_upsampled_reduced = self.deconv5(conv5_upsampled)
+
 
             # ⭐ 应用 NoiseEstimationAndSuppressionModule 到 conv4
             conv4_processed, noise_guidance_4 = self.noise_suppression_4(conv4)

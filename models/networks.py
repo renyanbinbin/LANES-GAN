@@ -11,9 +11,7 @@ import numpy as np
 from lib.nn import SynchronizedBatchNorm2d as SynBN2d
 
 
-###############################################################################
 # Functions
-###############################################################################
 
 def pad_tensor(input):
     height_org, width_org = input.shape[2], input.shape[3]
@@ -205,6 +203,7 @@ class GANLoss(nn.Module):
         return self.loss(input, target_tensor)
 
 
+
 class DiscLossWGANGP():
     def __init__(self):
         self.LAMBDA = 10
@@ -292,6 +291,19 @@ class ResnetGenerator(nn.Module):
         else:
             return self.model(input)
 
+class IREncoder(nn.Module):
+    def __init__(self, out_channels=512):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Conv2d(1, out_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1),
+            nn.ReLU(inplace=True),
+        )
+    def forward(self, x):
+        return self.encoder(x)
+
+
 
 # Define a resnet block
 class ResnetBlock(nn.Module):
@@ -349,38 +361,53 @@ class UnetGenerator(nn.Module):
         # currently support only input_nc == output_nc
         assert (input_nc == output_nc)
 
-        self.noise_suppression_L3 = None
-        self.noise_suppression_L4 = None
 
-        if self.opt and hasattr(self.opt, 'use_noise_module') and self.opt.use_noise_module:
-            self.noise_suppression_L3 = NoiseEstimationAndSuppressionModule(ngf * 4, ngf * 4, self.opt)
-            self.noise_suppression_L4 = NoiseEstimationAndSuppressionModule(ngf * 8, ngf * 8, self.opt)
-            if self.opt.debug_mode:
-                print(
-                    f"NoiseEstimationAndSuppressionModule instantiated: L3 ({ngf * 4} channels), L4 ({ngf * 8} channels)")
+        # 新增：实例化 NTD 模块
+        self.ntd_module_L3 = NTD(num_channels_dark=ngf * 4, num_channels_ir=128)
+        self.ntd_module_L4 = NTD(num_channels_dark=ngf * 8, num_channels_ir=256)
+
+
+        # --- 新增：定义开关，防止 AttributeError ---
+        self.ntd_suppression_L3 = True
+        self.ntd_suppression_L4 = True
 
         # construct unet structure
-        unet_block = UnetSkipConnectionBlock(ngf * 8, ngf * 8, norm_layer=norm_layer, innermost=True, opt=opt,
-                                             noise_suppression_L3=self.noise_suppression_L3,
-                                             noise_suppression_L4=self.noise_suppression_L4)
+        # innermost
+        unet_block = UnetSkipConnectionBlock(
+            ngf * 8, ngf * 8, innermost=True, opt=opt,
+            ntd_module_L3=self.ntd_module_L3,
+            ntd_module_L4=self.ntd_module_L4
+        )
 
+        # middle layers
         for i in range(num_downs - 5):
-            unet_block = UnetSkipConnectionBlock(ngf * 8, ngf * 8, unet_block, norm_layer=norm_layer,
-                                                 use_dropout=use_dropout, opt=opt,
-                                                 noise_suppression_L3=self.noise_suppression_L3,
-                                                 noise_suppression_L4=self.noise_suppression_L4)
-        unet_block = UnetSkipConnectionBlock(ngf * 4, ngf * 8, unet_block, norm_layer=norm_layer, opt=opt,
-                                             noise_suppression_L3=self.noise_suppression_L3,
-                                             noise_suppression_L4=self.noise_suppression_L4)
-        unet_block = UnetSkipConnectionBlock(ngf * 2, ngf * 4, unet_block, norm_layer=norm_layer, opt=opt,
-                                             noise_suppression_L3=self.noise_suppression_L3,
-                                             noise_suppression_L4=self.noise_suppression_L4)
-        unet_block = UnetSkipConnectionBlock(ngf, ngf * 2, unet_block, norm_layer=norm_layer, opt=opt,
-                                             noise_suppression_L3=self.noise_suppression_L3,
-                                             noise_suppression_L4=self.noise_suppression_L4)
-        unet_block = UnetSkipConnectionBlock(output_nc, ngf, unet_block, outermost=True, norm_layer=norm_layer, opt=opt,
-                                             noise_suppression_L3=self.noise_suppression_L3,
-                                             noise_suppression_L4=self.noise_suppression_L4)
+            unet_block = UnetSkipConnectionBlock(
+                ngf * 8, ngf * 8, unet_block, opt=opt,
+                use_dropout=use_dropout,
+                ntd_module_L3=self.ntd_module_L3,
+                ntd_module_L4=self.ntd_module_L4
+            )
+
+        unet_block = UnetSkipConnectionBlock(
+            ngf * 4, ngf * 8, unet_block, opt=opt,
+            ntd_module_L3=self.ntd_module_L3,
+            ntd_module_L4=self.ntd_module_L4
+        )
+        unet_block = UnetSkipConnectionBlock(
+            ngf * 2, ngf * 4, unet_block, opt=opt,
+            ntd_module_L3=self.ntd_module_L3,
+            ntd_module_L4=self.ntd_module_L4
+        )
+        unet_block = UnetSkipConnectionBlock(
+            ngf, ngf * 2, unet_block, opt=opt,
+            ntd_module_L3=self.ntd_module_L3,
+            ntd_module_L4=self.ntd_module_L4
+        )
+        unet_block = UnetSkipConnectionBlock(
+            output_nc, ngf, unet_block, outermost=True, opt=opt,
+            ntd_module_L3=self.ntd_module_L3,
+            ntd_module_L4=self.ntd_module_L4
+        )
 
         if skip == True:
             skipmodule = SkipModule(unet_block, opt)
@@ -388,87 +415,65 @@ class UnetGenerator(nn.Module):
         else:
             self.model = unet_block
 
-    def forward(self, input_image, gray_image):  # 保持这里的签名不变
-        # ⭐⭐⭐ 核心修改在这里 ⭐⭐⭐
-        # 考虑到您的配置是 gpu_ids: [1] 和 batchSize: 1
-        # 在这种情况下，使用 nn.DataParallel 是没有必要的，并且可能导致参数传递问题。
-        # 直接调用模型的 forward 方法是最简单且高效的。
-        if self.gpu_ids and len(self.gpu_ids) > 0:
-            if len(self.gpu_ids) == 1:
-                # 单GPU情况：直接调用模型的forward方法
-                output_fake_B, all_noise_guidance = self.model(input_image, gray_image)
-            else:
-                # 多GPU情况：使用nn.DataParallel。
-                # 理论上，nn.DataParallel应该能够正确处理 (tensor1, tensor2) 这样的输入元组。
-                # 但如果未来多GPU依然出现问题，可能需要进一步调试DataParallel的scatter/gather行为
-                # 例如尝试传递字典 {'x': input_image, 'gray_image': gray_image}
-                # 但对于大多数情况，目前的元组传递方式是标准的。
-                output_fake_B, all_noise_guidance = nn.parallel.data_parallel(self.model, (input_image, gray_image), self.gpu_ids)
+    def forward(self, dark_image, ir_feat):
+        if self.gpu_ids and len(self.gpu_ids) > 1:
+            # 多GPU模式，使用data_parallel
+            output_fake_B, ntd_outputs = nn.parallel.data_parallel(self.model, (dark_image, ir_feat), self.gpu_ids)
         else:
-            # CPU情况：直接调用模型的forward方法
-            output_fake_B, all_noise_guidance = self.model(input_image, gray_image)
+            # 单GPU或CPU模式，直接调用模型
+            output_fake_B, ntd_outputs = self.model(dark_image, ir_feat)
 
-        return output_fake_B, all_noise_guidance
+        return output_fake_B, ntd_outputs
 class SkipModule(nn.Module):
     def __init__(self, submodule, opt):
         super(SkipModule, self).__init__()
         self.submodule = submodule
         self.opt = opt
 
-    # ⭐⭐⭐ 关键修改点 ⭐⭐⭐
-    # 1. 改变 forward 方法签名，使其接收 gray_image
-    # 2. 调整 submodule 的调用，传入 gray_image
-    # 3. 调整返回值的处理，因为 submodule 现在返回 (tensor, dict)
-    def forward(self, x, gray_image): # <-- 必须接收 gray_image 参数
-        # 调用内部的 submodule (UnetSkipConnectionBlock)，它现在期望两个参数
-        # 并且 UnetSkipConnectionBlock 返回 (final_output, all_noise_guidance)
-        unet_output, all_noise_guidance = self.submodule(x, gray_image)
-
-        # 根据原始代码的逻辑：
-        # return self.opt.skip * x + latent, latent
-        # 这里的 latent 对应 unet_output (生成图像)
-        # 所以最终生成的图像是原始输入 x 和 UNet 输出 unet_output 的混合。
-        # 同时，我们还需要返回 all_noise_guidance。
-
-        final_image = self.opt.skip * x + unet_output # 这是最终的图像输出
-
-        # SkipModule 应该返回最终的图像和收集到的噪声引导信息
-        return final_image, all_noise_guidance
+    def forward(self, dark_image, ir_feat):
+        unet_output, ntd_outputs = self.submodule(dark_image, ir_feat)
+        final_image = self.opt.skip * dark_image + unet_output
+        return final_image, ntd_outputs
 
 
+# Defines the submodule with skip connection.
+# X -------------------identity---------------------- X
+#   |-- downsampling -- |submodule| -- upsampling --|
 # Defines the submodule with skip connection.
 # X -------------------identity---------------------- X
 #   |-- downsampling -- |submodule| -- upsampling --|
 class UnetSkipConnectionBlock(nn.Module):
     def __init__(self, outer_nc, inner_nc,
                  submodule=None, outermost=False, innermost=False, norm_layer=nn.BatchNorm2d, use_dropout=False,
-                 opt=None, noise_suppression_L3=None,
-                 noise_suppression_L4=None):  # <--- 修改点 1: 增加 noise_suppression 模块参数
+                 opt=None, ntd_module_L3=None, ntd_module_L4=None,noise_suppression_L3=True, noise_suppression_L4=True):
         super(UnetSkipConnectionBlock, self).__init__()
         self.outermost = outermost
-        self.innermost = innermost  # <--- 存储 innermost
-        self.opt = opt  # <--- 存储 opt
-        self.norm_layer = norm_layer  # <--- 存储 norm_layer
-        self.use_dropout = use_dropout  # <--- 存储 use_dropout
-        self.submodule = submodule  # <--- 存储 submodule
-        self.outer_nc = outer_nc  # <--- 存储 outer_nc
-        self.inner_nc = inner_nc  # <--- 存储 inner_nc
+        self.innermost = innermost
+        self.opt = opt
+        self.norm_layer = norm_layer
+        self.use_dropout = use_dropout
+        self.submodule = submodule
+        self.outer_nc = outer_nc
+        self.inner_nc = inner_nc
 
-        # ----------------------------------------------------------------------
-        # 修改点 2: 存储噪声抑制模块实例
-        self.noise_suppression_L3 = noise_suppression_L3
-        self.noise_suppression_L4 = noise_suppression_L4
-        # ----------------------------------------------------------------------
+        # --- 新增：存储 NTD 模块实例 ---
+        self.ntd_module_L3 = ntd_module_L3
+        self.ntd_module_L4 = ntd_module_L4
+        # -------------------------------
 
-        # Determine if bias is needed for Conv layers based on norm_layer
+        # --- 在 __init__ 里新增 ---
+        if inner_nc == opt.ngf * 4:  # L3 层
+            self.ir_reduce_conv3 = nn.Conv2d(512, 256, kernel_size=1, stride=1, padding=0)
+            self.skip_reduce_conv3 = nn.Conv2d(768, 512, kernel_size=1, stride=1, padding=0)
+        elif inner_nc == opt.ngf * 8:  # L4 层
+            self.ir_reduce_conv4 = nn.Conv2d(512, 256, kernel_size=1, stride=1, padding=0)
+            self.skip_reduce_conv4 = nn.Conv2d(768, 512, kernel_size=1, stride=1, padding=0)
+
+        # Determine if bias is needed
         if type(norm_layer) == functools.partial:
             use_bias = norm_layer.func == nn.InstanceNorm2d
         else:
             use_bias = norm_layer == nn.InstanceNorm2d
-
-        # Define individual layers for clarity and to allow manual control in forward
-        # We define them as attributes here, and build Sequential models later if needed,
-        # or call them individually in forward.
 
         # Downsampling path for this block
         downconv = nn.Conv2d(outer_nc, inner_nc, kernel_size=4, stride=2, padding=1, bias=use_bias)
@@ -477,130 +482,97 @@ class UnetSkipConnectionBlock(nn.Module):
 
         # Upsampling path for this block
         uprelu = nn.ReLU(True)
-        # Note: upconv input channels depend on whether it's innermost or not.
-        # It's inner_nc for innermost, and inner_nc * 2 for others (due to skip connection concatenation).
-        # We will handle this logic in the forward method or build these layers specifically.
-        upnorm = norm_layer(outer_nc) # Instantiate the norm layer for the upsampling path
+        upnorm = norm_layer(outer_nc)
 
-        # Reconstruct down_layers and up_layers as nn.Sequential
-        # This allows us to manipulate the data flow between them in forward()
         if outermost:
             self.down_layers = nn.Sequential(downconv)
-            # The upconv for outermost: input is inner_nc*2, output is outer_nc
             self.upconv = nn.ConvTranspose2d(inner_nc * 2, outer_nc, kernel_size=4, stride=2, padding=1)
-            self.up_final_activation = nn.Tanh()  # Final activation
+            self.up_final_activation = nn.Tanh()
         elif innermost:
             self.down_layers = nn.Sequential(downrelu, downconv)
-            # The upconv for innermost: input is inner_nc, output is outer_nc
             self.upconv = nn.ConvTranspose2d(inner_nc, outer_nc, kernel_size=4, stride=2, padding=1, bias=use_bias)
-            self.up_norm = upnorm if opt.use_norm == 1 else nn.Identity()  # Apply norm if opt.use_norm == 1
-        else:  # intermediate blocks
+            self.up_norm = upnorm if opt.use_norm == 1 else nn.Identity()
+        else:
             self.down_layers = nn.Sequential(downrelu, downconv, downnorm)
-            # The upconv for intermediate: input is inner_nc*2, output is outer_nc
             self.upconv = nn.ConvTranspose2d(inner_nc * 2, outer_nc, kernel_size=4, stride=2, padding=1, bias=use_bias)
-            self.up_norm = upnorm if opt.use_norm == 1 else nn.Identity()  # Apply norm if opt.use_norm == 1
+            self.up_norm = upnorm if opt.use_norm == 1 else nn.Identity()
             self.dropout = nn.Dropout(0.5) if use_dropout else nn.Identity()
 
-        # No self.model = nn.Sequential(*model) here. We will manually control the flow in forward.
-
-    # ----------------------------------------------------------------------
-    # 修改点 3: UnetSkipConnectionBlock 的 forward 方法签名
-    # 必须接收 gray_image，并传递给 submodule
-    def forward(self, x, gray_image):  # <--- 关键修改点
-        all_noise_guidance = {}  # 初始化一个字典，用于收集本层及子模块的噪声引导图
+    # --- 关键修改点：forward 方法签名和内部逻辑 ---
+    def forward(self, dark_feat, ir_feat):
+        # 字典用于收集本层及子模块的 NTD 输出
+        ntd_outputs = {}
 
         # Encoder path for the current block
-        down_feature = self.down_layers(x)
+        down_feature = self.down_layers(dark_feat)
 
         if self.outermost:
-            # Outermost block: x is the original input_image.
-            # down_feature (ngf channels) is the result of the first downsampling.
-            # This 'down_feature' is passed to the rest of the UNet (submodule).
-            # It also serves as the skip connection for the final concatenation.
-
-            # Recursively call the submodule with the down_feature and gray_image
-            submodule_output_feature, sub_module_noise_guidance = self.submodule(down_feature, gray_image)
-            all_noise_guidance.update(sub_module_noise_guidance)  # Aggregate noise guidance from inner blocks
-
-            # Concatenate skip connection (down_feature) and submodule output
-            # Both are expected to be `inner_nc` (ngf) channels, resulting in `inner_nc * 2` for upconv
+            # Outermost block:
+            submodule_output_feature, submodule_ntd_outputs = self.submodule(down_feature, ir_feat)
+            ntd_outputs.update(submodule_ntd_outputs)
+            print("输出输出L3/L4 processed_skip_feature:", processed_skip_feature.shape)
+            print("输出输出L3/L4 submodule_output_feature:", submodule_output_feature.shape)
             combined_feature = torch.cat([down_feature, submodule_output_feature], 1)
+            print("输出输出inner_nc:", self.inner_nc, "combined_feature channels:", combined_feature.shape[1])
 
-            # Upsampling path for outermost block: uprelu, upconv, Tanh
-            up_output = self.upconv(self.up_final_activation(combined_feature))  # Apply Tanh after upconv
-
-            # Note: The original code's Tanh was `up = [uprelu, upconv, nn.Tanh()]`.
-            # If `self.upconv` is only the conv layer, then `uprelu` needs to be applied before `upconv`.
-            # Let's make it clearer:
             final_output = self.up_final_activation(self.upconv(self.up_final_activation(combined_feature)))
-            # No, this is incorrect. The `uprelu` should be before upconv.
-            # Original: up = [uprelu, upconv, nn.Tanh()] -> means uprelu(input) -> upconv(result) -> tanh(result)
-            final_output = self.up_final_activation(
-                self.upconv(nn.ReLU(True)(combined_feature)))  # Re-instantiate uprelu here to match original
-            # OR, if `uprelu` is always ReLU(True), then better to use `F.relu`
-
-            return final_output, all_noise_guidance
+            return final_output, ntd_outputs
 
         elif self.innermost:
-            # Innermost block (bottleneck): x is input feature map
-            # down_feature is already processed by `self.down_layers` (downrelu, downconv)
-
-            # No submodule to call. This is the deepest point.
-
-            # Upsampling path for innermost block: uprelu, upconv, upnorm
-            # The upconv for innermost expects `inner_nc` input channels, which `down_feature` has.
-            up_output = self.upconv(nn.ReLU(True)(down_feature))  # Apply uprelu
-            final_output = self.up_norm(up_output)  # Apply upnorm if opt.use_norm == 1
-
-            # Innermost block does not apply noise suppression nor collects from submodules
-            return final_output, {}  # Returns empty guidance dict
+            # Innermost block (bottleneck)
+            up_output = self.upconv(nn.ReLU(True)(down_feature))
+            final_output = self.up_norm(up_output)
+            return final_output, {}
 
         else:
-            # Intermediate blocks: x is input feature map (from previous downconv)
+            # Intermediate blocks
+            # 1. Recursively call submodule with `down_feature` 和 `ir_feat`
+            submodule_output_feature, submodule_ntd_outputs = self.submodule(down_feature, ir_feat)
+            ntd_outputs.update(submodule_ntd_outputs)
 
-            # 1. `down_feature` (current encoder feature, also for skip connection) is already computed.
+            # 2. 对跳跃连接 `down_feature` 应用 NTD 模块
+            processed_skip_feature = down_feature  # 默认不处理
 
-            # 2. Recursively call submodule with `down_feature` and `gray_image`
-            submodule_output_feature, sub_module_noise_guidance = self.submodule(down_feature, gray_image)
-            all_noise_guidance.update(sub_module_noise_guidance)  # Aggregate noise guidance from inner blocks
+            if self.inner_nc == self.opt.ngf * 4:  # L3 层
+                ir_feat_guide = F.interpolate(ir_feat, size=down_feature.size()[2:], mode='bilinear',
+                                              align_corners=False)
+                ir_feat_guide = self.ir_reduce_conv3(ir_feat_guide)
 
-            # 3. Apply NoiseEstimationAndSuppressionModule on the skip connection (`down_feature`)
-            processed_skip_feature = down_feature  # Default: no processing
-            current_level_noise_guidance = {}  # For this level's noise map
+                T_feat, N_feat, mask_feat = self.ntd_module_L3(dark_feat=down_feature, ir_feat=ir_feat_guide)
+                processed_skip_feature = T_feat
+                ntd_outputs['F_L3'] = down_feature
+                ntd_outputs['T_L3'] = T_feat
+                ntd_outputs['N_L3'] = N_feat
+                ntd_outputs['mask_L3'] = mask_feat
 
-            if self.opt and hasattr(self.opt, 'use_noise_module') and self.opt.use_noise_module \
-                    and hasattr(self.opt, 'lambda_noise_dark') and self.opt.lambda_noise_dark > 0:
+            elif self.inner_nc == self.opt.ngf * 8:  # L4 层
+                ir_feat_guide = F.interpolate(ir_feat, size=down_feature.size()[2:], mode='bilinear',
+                                              align_corners=False)
+                ir_feat_guide = self.ir_reduce_conv4(ir_feat_guide)
 
-                # Determine which noise module to use based on current block's `inner_nc` (which is outer_nc for next block)
-                # The skip connection `down_feature` has `inner_nc` channels.
-                # L3 is ngf*4, L4 is ngf*8 (these are 'inner_nc' of the block)
-                if self.inner_nc == self.opt.ngf * 4:  # This block is at the ngf*4 to ngf*8 transition, its skip has ngf*4 channels
-                    if self.noise_suppression_L3 is not None:
-                        processed_skip_feature, current_level_noise_guidance['L3'] = \
-                            self.noise_suppression_L3(down_feature)
-                        if self.opt.debug_mode:
-                            print(f"Applied L3 noise suppression at inner_nc={self.inner_nc}")
-                elif self.inner_nc == self.opt.ngf * 8:  # This block is at the ngf*8 to ngf*8 transition, its skip has ngf*8 channels
-                    if self.noise_suppression_L4 is not None:
-                        processed_skip_feature, current_level_noise_guidance['L4'] = \
-                            self.noise_suppression_L4(down_feature)
-                        if self.opt.debug_mode:
-                            print(f"Applied L4 noise suppression at inner_nc={self.inner_nc}")
+                T_feat, N_feat, mask_feat = self.ntd_module_L4(dark_feat=down_feature, ir_feat=ir_feat_guide)
+                processed_skip_feature = T_feat
+                ntd_outputs['F_L4'] = down_feature
+                ntd_outputs['T_L4'] = T_feat
+                ntd_outputs['N_L4'] = N_feat
+                ntd_outputs['mask_L4'] = mask_feat
 
-            all_noise_guidance.update(current_level_noise_guidance)  # Aggregate current level's noise map
+            # 3. Concatenate processed skip connection and submodule output
+            if self.inner_nc == self.opt.ngf * 4:
+                combined_feature = self.skip_reduce_conv3(
+                    torch.cat([processed_skip_feature, submodule_output_feature], 1))
+            elif self.inner_nc == self.opt.ngf * 8:
+                combined_feature = self.skip_reduce_conv4(
+                    torch.cat([processed_skip_feature, submodule_output_feature], 1))
+            else:
+                combined_feature = torch.cat([processed_skip_feature, submodule_output_feature], 1)
 
-            # 4. Concatenate processed skip connection and submodule output
-            # Both are expected to be `inner_nc` channels, resulting in `inner_nc * 2` for upconv
-            combined_feature = torch.cat([processed_skip_feature, submodule_output_feature], 1)
+            # 4. Upsampling path
+            up_output = self.upconv(nn.ReLU(True)(combined_feature))
+            norm_output = self.up_norm(up_output)
+            final_output = self.dropout(norm_output)
 
-            # 5. Upsampling path for intermediate block: uprelu, upconv, upnorm, dropout
-            up_output = self.upconv(nn.ReLU(True)(combined_feature))  # Apply uprelu
-            norm_output = self.up_norm(up_output)  # Apply upnorm
-            final_output = self.dropout(norm_output)  # Apply dropout
-
-            return final_output, all_noise_guidance
-    # ----------------------------------------------------------------------
-# Defines the PatchGAN discriminator with the specified arguments.
+            return final_output, ntd_outputs
 
 class NLayerDiscriminator(nn.Module):
     def __init__(self, input_nc, ndf=64, n_layers=3, norm_layer=nn.BatchNorm2d, use_sigmoid=False, gpu_ids=[]):
@@ -746,81 +718,62 @@ class FCDiscriminator(nn.Module):
             output = self.sigmoid(output)
         return output
 
+# 用于计算 Gram 矩阵的辅助类
+class GramMatrix(nn.Module):
+    def forward(self, input_tensor):
+        b, c, h, w = input_tensor.size()
+        F = input_tensor.view(b, c, h * w)
+        G = torch.bmm(F, F.transpose(1, 2))
+        G.div_(h * w)
+        return G
 
-class NoiseEstimationAndSuppressionModule(nn.Module):
-    def __init__(self, in_channels, out_channels, opt):
-        super(NoiseEstimationAndSuppressionModule, self).__init__()
-        self.opt = opt
+# NTD 模块的 Gram 损失
+class GramLoss(nn.Module):
+    def __init__(self):
+        super(GramLoss, self).__init__()
+        self.criterion = nn.L1Loss()
+        self.gram = GramMatrix()
 
-        # 噪声估计分支：一个简单的卷积层来估计噪声图或噪声水平
-        # 这里的 in_channels 是跳跃连接的特征图的通道数
-        # 我们可以输出一个单通道的噪声图，或者直接输出一个标量噪声水平
-        # 暂时我们输出一个与输入特征图相同空间大小的“噪声引导图”
-        self.noise_estimator = nn.Sequential(
-            nn.Conv2d(in_channels, in_channels // 2, kernel_size=3, padding=1),
-            nn.LeakyReLU(0.2, inplace=True),
-            nn.Conv2d(in_channels // 2, 1, kernel_size=1, padding=0),  # 输出单通道噪声图
-            nn.Sigmoid()  # 将输出限制在 0-1 之间，可以解释为噪声强度或抑制因子
-        )
+    def forward(self, x, y):
+        gram_x = self.gram(x)
+        gram_y = self.gram(y)
+        return self.criterion(gram_x, gram_y)
 
-        # 自适应抑制分支：使用一个可学习的滤波器或注意力机制
-        # 这里我们先用一个简单的卷积来模拟可学习的滤波器，并结合估计的噪声图
-        self.adaptive_filter = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1),
-            nn.LeakyReLU(0.2, inplace=True),
-            # 可以在这里加入注意力机制，例如 Squeeze-and-Excitation 或者 Channel Attention
-            # nn.Conv2d(out_channels, out_channels, kernel_size=1) # 简单的 1x1 卷积
-        )
+# NTD 模块的 TV 损失（总变差损失）
+class TVLoss(nn.Module):
+    def __init__(self, TVLoss_weight=1):
+        super(TVLoss, self).__init__()
+        self.TVLoss_weight = TVLoss_weight
 
-        # 如果需要归一化层
-        if self.opt.use_norm == 1:
-            self.bn_filter = SynBN2d(out_channels) if self.opt.syn_norm else nn.BatchNorm2d(out_channels)
-        else:
-            self.bn_filter = nn.Identity()  # 如果不使用归一化，则使用 Identity
+    def forward(self, x):
+        batch_size = x.size()[0]
+        h_x = x.size()[2]
+        w_x = x.size()[3]
+        count_h = self.tensor_size(x[:, :, 1:, :])
+        count_w = self.tensor_size(x[:, :, :, 1:])
+        h_tv = torch.pow((x[:, :, 1:, :] - x[:, :, :h_x - 1, :]), 2).sum()
+        w_tv = torch.pow((x[:, :, :, 1:] - x[:, :, :, :w_x - 1]), 2).sum()
+        return self.TVLoss_weight * 2 * (h_tv / count_h + w_tv / count_w) / batch_size
 
-    def forward(self, feature_map):
-        # 1. 噪声估计
-        noise_guidance = self.noise_estimator(feature_map)  # 输出 0-1 的噪声引导图
-        noise_guidance = torch.clamp(noise_guidance, min=0.01, max=0.99)  #添加这一行
-
-
-        # 2. 自适应抑制
-        # 这里的逻辑是：通过 adaptive_filter 处理特征图，然后用 noise_guidance 来“调制”它
-        # 比如，noise_guidance 越接近 1，表示噪声越多，我们可能希望抑制越强
-        # 一个简单的调制可以是 (1 - noise_guidance) * processed_feature_map
-        # 或者直接作为注意力权重
-        processed_feature = self.adaptive_filter(feature_map)
-
-        # 尝试一个简单的自适应策略：噪声引导图作为抑制因子
-        # 假设 noise_guidance 接近 1 表示高噪声，我们希望抑制；接近 0 表示低噪声，我们希望保留
-        # 所以使用 (1 - noise_guidance) 作为乘法因子
-        # 也可以考虑更复杂的注意力机制，例如：
-        # attention_weights = self.attention_module(feature_map)
-        # output = feature_map * attention_weights
-
-        # 这里我们先用一个简单的乘法来模拟抑制：
-        # 假设 noise_guidance 越大，我们希望输出的特征图越“平滑”或被抑制
-        # 那么 (1 - noise_guidance) 就会在噪声大的地方接近 0，在噪声小的地方接近 1
-        output_feature = processed_feature * (1 - noise_guidance)
-
-        # 应用归一化
-        output_feature = self.bn_filter(output_feature)
-
-        return output_feature, noise_guidance  # 返回处理后的特征图和估计的噪声引导图 (用于损失函数)
+    @staticmethod
+    def tensor_size(t):
+        return t.size()[1] * t.size()[2] * t.size()[3]
 
 
 class Unet_resize_conv(nn.Module):
     def __init__(self, opt, skip):
         super(Unet_resize_conv, self).__init__()
-
         self.opt = opt
         self.skip = skip
         p = 1
-        self.all_noise_guidance = {}
-        # self.conv1_1 = nn.Conv2d(4, 32, 3, padding=p)
+
+        # 移除 NTD 模块的定义，它们属于 single_model.py
+        self.ir_reduce_latent = nn.Conv2d(512, 3, kernel_size=1, stride=1, padding=0)
+        self.ir_reduce_conv4 = nn.Conv2d(512, 256, kernel_size=1, stride=1, padding=0)
+        self.ir_reduce_conv3 = nn.Conv2d(512, 128, kernel_size=1, stride=1, padding=0)
+
         if opt.self_attention:
-            self.conv1_1 = nn.Conv2d(4, 32, 3, padding=p)
-            # self.conv1_1 = nn.Conv2d(3, 32, 3, padding=p)
+            self.conv1_1 = nn.Conv2d(3, 32, 3, padding=p)
             self.downsample_1 = nn.MaxPool2d(2)
             self.downsample_2 = nn.MaxPool2d(2)
             self.downsample_3 = nn.MaxPool2d(2)
@@ -875,15 +828,6 @@ class Unet_resize_conv(nn.Module):
         if self.opt.use_norm == 1:
             self.bn5_2 = SynBN2d(512) if self.opt.syn_norm else nn.BatchNorm2d(512)
 
-        # ⭐ NEW: 实例化噪声估计与抑制模块 for conv4 (256 channels)
-        self.noise_suppression_4 = NoiseEstimationAndSuppressionModule(in_channels=256, out_channels=256, opt=opt)
-        # ⭐ NEW: 实例化噪声估计与抑制模块 for conv3 (128 channels)
-        self.noise_suppression_3 = NoiseEstimationAndSuppressionModule(in_channels=128, out_channels=128, opt=opt)
-        # 如果你未来想在conv2或conv1上添加，也在这里实例化：
-        # self.noise_suppression_2 = NoiseEstimationAndSuppressionModule(in_channels=64, out_channels=64, opt=opt)
-        # self.noise_suppression_1 = NoiseEstimationAndSuppressionModule(in_channels=32, out_channels=32, opt=opt)
-
-        # self.deconv5 = nn.ConvTranspose2d(512, 256, 2, stride=2)
         self.deconv5 = nn.Conv2d(512, 256, 3, padding=p)
         self.conv6_1 = nn.Conv2d(512, 256, 3, padding=p)
         self.LReLU6_1 = nn.LeakyReLU(0.2, inplace=True)
@@ -894,18 +838,6 @@ class Unet_resize_conv(nn.Module):
         if self.opt.use_norm == 1:
             self.bn6_2 = SynBN2d(256) if self.opt.syn_norm else nn.BatchNorm2d(256)
 
-        # self.deconv5 = nn.ConvTranspose2d(512, 256, 2, stride=2)
-        self.deconv5 = nn.Conv2d(512, 256, 3, padding=p)
-        self.conv6_1 = nn.Conv2d(512, 256, 3, padding=p)
-        self.LReLU6_1 = nn.LeakyReLU(0.2, inplace=True)
-        if self.opt.use_norm == 1:
-            self.bn6_1 = SynBN2d(256) if self.opt.syn_norm else nn.BatchNorm2d(256)
-        self.conv6_2 = nn.Conv2d(256, 256, 3, padding=p)
-        self.LReLU6_2 = nn.LeakyReLU(0.2, inplace=True)
-        if self.opt.use_norm == 1:
-            self.bn6_2 = SynBN2d(256) if self.opt.syn_norm else nn.BatchNorm2d(256)
-
-        # self.deconv6 = nn.ConvTranspose2d(256, 128, 2, stride=2)
         self.deconv6 = nn.Conv2d(256, 128, 3, padding=p)
         self.conv7_1 = nn.Conv2d(256, 128, 3, padding=p)
         self.LReLU7_1 = nn.LeakyReLU(0.2, inplace=True)
@@ -916,7 +848,6 @@ class Unet_resize_conv(nn.Module):
         if self.opt.use_norm == 1:
             self.bn7_2 = SynBN2d(128) if self.opt.syn_norm else nn.BatchNorm2d(128)
 
-        # self.deconv7 = nn.ConvTranspose2d(128, 64, 2, stride=2)
         self.deconv7 = nn.Conv2d(128, 64, 3, padding=p)
         self.conv8_1 = nn.Conv2d(128, 64, 3, padding=p)
         self.LReLU8_1 = nn.LeakyReLU(0.2, inplace=True)
@@ -927,7 +858,6 @@ class Unet_resize_conv(nn.Module):
         if self.opt.use_norm == 1:
             self.bn8_2 = SynBN2d(64) if self.opt.syn_norm else nn.BatchNorm2d(64)
 
-        # self.deconv8 = nn.ConvTranspose2d(64, 32, 2, stride=2)
         self.deconv8 = nn.Conv2d(64, 32, 3, padding=p)
         self.conv9_1 = nn.Conv2d(64, 32, 3, padding=p)
         self.LReLU9_1 = nn.LeakyReLU(0.2, inplace=True)
@@ -940,45 +870,17 @@ class Unet_resize_conv(nn.Module):
         if self.opt.tanh:
             self.tanh = nn.Tanh()
 
-    def depth_to_space(self, input, block_size):
-        block_size_sq = block_size * block_size
-        output = input.permute(0, 2, 3, 1)
-        (batch_size, d_height, d_width, d_depth) = output.size()
-        s_depth = int(d_depth / block_size_sq)
-        s_width = int(d_width * block_size)
-        s_height = int(d_height * block_size)
-        t_1 = output.resize(batch_size, d_height, d_width, block_size_sq, s_depth)
-        spl = t_1.split(block_size, 3)
-        stack = [t_t.resize(batch_size, d_height, s_width, s_depth) for t_t in spl]
-        output = torch.stack(stack, 0).transpose(0, 1).permute(0, 2, 1, 3, 4).resize(batch_size, s_height, s_width,
-                                                                                     s_depth)
-        output = output.permute(0, 3, 1, 2)
-        return output
-
-    def forward(self, input, gray):
+    def forward(self, dark_image):
         flag = 0
-        if input.size()[3] > 2200:
+        if dark_image.size()[3] > 2200:
             avg = nn.AvgPool2d(2)
-            input = avg(input)
-            gray = avg(gray)
+            dark_image = avg(dark_image)
             flag = 1
-            # pass
-        input, pad_left, pad_right, pad_top, pad_bottom = pad_tensor(input)
-        gray, pad_left, pad_right, pad_top, pad_bottom = pad_tensor(gray)
-        if self.opt.self_attention:
-            gray_2 = self.downsample_1(gray)
-            gray_3 = self.downsample_2(gray_2)
-            gray_4 = self.downsample_3(gray_3)
-            gray_5 = self.downsample_4(gray_4)
 
-        # ⭐ MODIFIED: Initialize all_noise_guidance as a class instance attribute
-        self.all_noise_guidance = {}
+        dark_image, pad_left, pad_right, pad_top, pad_bottom = pad_tensor(dark_image)
 
         if self.opt.use_norm == 1:
-            if self.opt.self_attention:
-                x = self.bn1_1(self.LReLU1_1(self.conv1_1(torch.cat((input, gray), 1))))
-            else:
-                x = self.bn1_1(self.LReLU1_1(self.conv1_1(input)))
+            x = self.bn1_1(self.LReLU1_1(self.conv1_1(dark_image)))
             conv1 = self.bn1_2(self.LReLU1_2(self.conv1_2(x)))
             x = self.max_pool1(conv1)
 
@@ -995,81 +897,39 @@ class Unet_resize_conv(nn.Module):
             x = self.max_pool4(conv4)
 
             x = self.bn5_1(self.LReLU5_1(self.conv5_1(x)))
-            x = x * gray_5 if self.opt.self_attention else x
             conv5 = self.bn5_2(self.LReLU5_2(self.conv5_2(x)))
 
-            conv5 = F.upsample(conv5, scale_factor=2, mode='bilinear')
+            conv5_upsampled = F.interpolate(conv5, scale_factor=2, mode='bilinear', align_corners=False)
+            conv5_upsampled_reduced = self.deconv5(conv5_upsampled)
 
-            # ⭐ 应用 NoiseEstimationAndSuppressionModule 到 conv4
-            conv4_processed, noise_guidance_4 = self.noise_suppression_4(conv4)
-            # ⭐ MODIFIED: Store noise_guidance_4 in self.all_noise_guidance
-            self.all_noise_guidance['conv4'] = noise_guidance_4
-            # 保持原有的 self_attention 逻辑，但现在应用于 processed_feature
-            conv4_to_cat = conv4_processed * gray_4 if self.opt.self_attention else conv4_processed
-
-            up6 = torch.cat([self.deconv5(conv5), conv4_to_cat], 1)  # 这里拼接的是处理过的 conv4
+            up6 = torch.cat([conv5_upsampled_reduced, conv4], 1)
             x = self.bn6_1(self.LReLU6_1(self.conv6_1(up6)))
             conv6 = self.bn6_2(self.LReLU6_2(self.conv6_2(x)))
 
-            conv6 = F.upsample(conv6, scale_factor=2, mode='bilinear')
+            conv6_upsampled = F.interpolate(conv6, scale_factor=2, mode='bilinear', align_corners=False)
+            conv6_upsampled_reduced = self.deconv6(conv6_upsampled)
 
-            # ⭐ 应用 NoiseEstimationAndSuppressionModule 到 conv3
-            conv3_processed, noise_guidance_3 = self.noise_suppression_3(conv3)
-            # ⭐ MODIFIED: Store noise_guidance_3 in self.all_noise_guidance
-            self.all_noise_guidance['conv3'] = noise_guidance_3
-            # 保持原有的 self_attention 逻辑，但现在应用于 processed_feature
-            conv3_to_cat = conv3_processed * gray_3 if self.opt.self_attention else conv3_processed
-
-            up7 = torch.cat([self.deconv6(conv6), conv3_to_cat], 1)  # 这里拼接的是处理过的 conv3
+            up7 = torch.cat([conv6_upsampled_reduced, conv3], 1)
             x = self.bn7_1(self.LReLU7_1(self.conv7_1(up7)))
             conv7 = self.bn7_2(self.LReLU7_2(self.conv7_2(x)))
 
-            conv7 = F.upsample(conv7, scale_factor=2, mode='bilinear')
-            # 这里的 conv2 和 conv1 目前没有通过你的模块，直接使用原始的 conv2 特征图
-            conv2_to_cat = conv2 * gray_2 if self.opt.self_attention else conv2  # 添加 conv2 的 self_attention 逻辑
-            up8 = torch.cat([self.deconv7(conv7), conv2_to_cat], 1)
+            conv7_upsampled = F.interpolate(conv7, scale_factor=2, mode='bilinear', align_corners=False)
+            conv7_upsampled_reduced = self.deconv7(conv7_upsampled)
+            conv2_to_cat = conv2
+            up8 = torch.cat([conv7_upsampled_reduced, conv2_to_cat], 1)
             x = self.bn8_1(self.LReLU8_1(self.conv8_1(up8)))
             conv8 = self.bn8_2(self.LReLU8_2(self.conv8_2(x)))
 
-            conv8 = F.upsample(conv8, scale_factor=2, mode='bilinear')
-            conv1_to_cat = conv1 * gray if self.opt.self_attention else conv1  # 添加 conv1 的 self_attention 逻辑
-            up9 = torch.cat([self.deconv8(conv8), conv1_to_cat], 1)
+            conv8_upsampled = F.interpolate(conv8, scale_factor=2, mode='bilinear', align_corners=False)
+            conv8_upsampled_reduced = self.deconv8(conv8_upsampled)
+            conv1_to_cat = conv1
+            up9 = torch.cat([conv8_upsampled_reduced, conv1_to_cat], 1)
             x = self.bn9_1(self.LReLU9_1(self.conv9_1(up9)))
             conv9 = self.LReLU9_2(self.conv9_2(x))
-
             latent = self.conv10(conv9)
 
-            if self.opt.times_residual:
-                latent = latent * gray
-
-            if self.opt.tanh:
-                latent = self.tanh(latent)
-            if self.skip:
-                if self.opt.linear_add:
-                    if self.opt.latent_threshold:
-                        latent = F.relu(latent)
-                    elif self.opt.latent_norm:
-                        latent = (latent - torch.min(latent)) / (torch.max(latent) - torch.min(latent))
-                    input = (input - torch.min(input)) / (torch.max(input) - torch.min(input))
-                    output = latent + input * self.opt.skip
-                    output = output * 2 - 1
-                else:
-                    if self.opt.latent_threshold:
-                        latent = F.relu(latent)
-                    elif self.opt.latent_norm:
-                        latent = (latent - torch.min(latent)) / (torch.max(latent) - torch.min(latent))
-                    output = latent + input * self.opt.skip
-            else:
-                output = latent
-
-            if self.opt.linear:
-                output = output / torch.max(torch.abs(output))
-
         elif self.opt.use_norm == 0:
-            if self.opt.self_attention:
-                x = self.LReLU1_1(self.conv1_1(torch.cat((input, gray), 1)))
-            else:
-                x = self.LReLU1_1(self.conv1_1(input))
+            x = self.LReLU1_1(self.conv1_1(dark_image))
             conv1 = self.LReLU1_2(self.conv1_2(x))
             x = self.max_pool1(conv1)
 
@@ -1086,88 +946,74 @@ class Unet_resize_conv(nn.Module):
             x = self.max_pool4(conv4)
 
             x = self.LReLU5_1(self.conv5_1(x))
-            x = x * gray_5 if self.opt.self_attention else x
             conv5 = self.LReLU5_2(self.conv5_2(x))
 
-            conv5 = F.upsample(conv5, scale_factor=2, mode='bilinear')
+            conv5_upsampled = F.interpolate(conv5, scale_factor=2, mode='bilinear', align_corners=False)
+            conv5_upsampled_reduced = self.deconv5(conv5_upsampled)
 
-            # ⭐ 应用 NoiseEstimationAndSuppressionModule 到 conv4 (use_norm == 0 分支)
-            conv4_processed, noise_guidance_4 = self.noise_suppression_4(conv4)
-            # ⭐ MODIFIED: Store noise_guidance_4 in self.all_noise_guidance
-            self.all_noise_guidance['conv4'] = noise_guidance_4
-            # 保持原有的 self_attention 逻辑，但现在应用于 processed_feature
-            conv4_to_cat = conv4_processed * gray_4 if self.opt.self_attention else conv4_processed
-
-            up6 = torch.cat([self.deconv5(conv5), conv4_to_cat], 1)  # 这里拼接的是处理过的 conv4
+            up6 = torch.cat([conv5_upsampled_reduced, conv4], 1)
             x = self.LReLU6_1(self.conv6_1(up6))
             conv6 = self.LReLU6_2(self.conv6_2(x))
 
-            conv6 = F.upsample(conv6, scale_factor=2, mode='bilinear')
+            conv6_upsampled = F.interpolate(conv6, scale_factor=2, mode='bilinear', align_corners=False)
+            conv6_upsampled_reduced = self.deconv6(conv6_upsampled)
 
-            # ⭐ 应用 NoiseEstimationAndSuppressionModule 到 conv3 (use_norm == 0 分支)
-            conv3_processed, noise_guidance_3 = self.noise_suppression_3(conv3)
-            # ⭐ MODIFIED: Store noise_guidance_3 in self.all_noise_guidance
-            self.all_noise_guidance['conv3'] = noise_guidance_3
-            # 保持原有的 self_attention 逻辑，但现在应用于 processed_feature
-            conv3_to_cat = conv3_processed * gray_3 if self.opt.self_attention else conv3_processed
-
-            up7 = torch.cat([self.deconv6(conv6), conv3_to_cat], 1)  # 这里拼接的是处理过的 conv3
+            up7 = torch.cat([conv6_upsampled_reduced, conv3], 1)
             x = self.LReLU7_1(self.conv7_1(up7))
             conv7 = self.LReLU7_2(self.conv7_2(x))
 
-            conv7 = F.upsample(conv7, scale_factor=2, mode='bilinear')
-            conv2_to_cat = conv2 * gray_2 if self.opt.self_attention else conv2
-            up8 = torch.cat([self.deconv7(conv7), conv2_to_cat], 1)
+            conv7_upsampled = F.interpolate(conv7, scale_factor=2, mode='bilinear', align_corners=False)
+            conv7_upsampled_reduced = self.deconv7(conv7_upsampled)
+            conv2_to_cat = conv2
+            up8 = torch.cat([conv7_upsampled_reduced, conv2_to_cat], 1)
             x = self.LReLU8_1(self.conv8_1(up8))
             conv8 = self.LReLU8_2(self.conv8_2(x))
 
-            conv8 = F.upsample(conv8, scale_factor=2, mode='bilinear')
-            conv1_to_cat = conv1 * gray if self.opt.self_attention else conv1
-            up9 = torch.cat([self.deconv8(conv8), conv1_to_cat], 1)
+            conv8_upsampled = F.interpolate(conv8, scale_factor=2, mode='bilinear', align_corners=False)
+            conv8_upsampled_reduced = self.deconv8(conv8_upsampled)
+            conv1_to_cat = conv1
+            up9 = torch.cat([conv8_upsampled_reduced, conv1_to_cat], 1)
             x = self.LReLU9_1(self.conv9_1(up9))
             conv9 = self.LReLU9_2(self.conv9_2(x))
-
             latent = self.conv10(conv9)
 
-            if self.opt.times_residual:
-                latent = latent * gray
+        if self.opt.tanh:
+            latent = self.tanh(latent)
 
-            if self.opt.tanh:
-                latent = self.tanh(latent)
-            if self.skip:
-                if self.opt.linear_add:
-                    if self.opt.latent_threshold:
-                        latent = F.relu(latent)
-                    elif self.opt.latent_norm:
-                        latent = (latent - torch.min(latent)) / (torch.max(latent) - torch.min(latent))
-                    input = (input - torch.min(input)) / (torch.max(input) - torch.min(input))
-                    output = latent + input * self.opt.skip
-                    output = output * 2 - 1
-                else:
-                    if self.opt.latent_threshold:
-                        latent = F.relu(latent)
-                    elif self.opt.latent_norm:
-                        latent = (latent - torch.min(latent)) / (torch.max(latent) - torch.min(latent))
-                    output = latent + input * self.opt.skip
+        if self.skip:
+            if self.opt.linear_add:
+                if self.opt.latent_threshold:
+                    latent = F.relu(latent)
+                elif self.opt.latent_norm:
+                    min_val = torch.min(latent)
+                    max_val = torch.max(latent)
+                    latent = (latent - min_val) / (max_val - min_val) if (max_val - min_val) > 0 else latent
+                min_val = torch.min(dark_image)
+                max_val = torch.max(dark_image)
+                normalized_input = (dark_image - min_val) / (max_val - min_val) if (
+                                                                                               max_val - min_val) > 0 else dark_image
+                output = latent + normalized_input * self.opt.skip
+                output = output * 2 - 1
             else:
-                output = latent
+                if self.opt.latent_threshold:
+                    latent = F.relu(latent)
+                elif self.opt.latent_norm:
+                    min_val = torch.min(latent)
+                    max_val = torch.max(latent)
+                    latent = (latent - min_val) / (max_val - min_val) if (max_val - min_val) > 0 else latent
+                output = latent + dark_image * self.opt.skip
+        else:
+            output = latent
 
-            if self.opt.linear:
-                output = output / torch.max(torch.abs(output))
+        if self.opt.linear:
+            output = output / torch.max(torch.abs(output))
 
-        # 移除 pad_tensor 引入的填充
         output = pad_tensor_back(output, pad_left, pad_right, pad_top, pad_bottom)
-        # 这里的 latent 和 gray 也需要根据 flag 调整，但它们可能不是最终返回的主输出
-        # 如果它们不影响最终的 output 结果，可以不改动
-        # latent = pad_tensor_back(latent, pad_left, pad_right, pad_top, pad_bottom) # 移除
-        # gray = pad_tensor_back(gray, pad_left, pad_right, pad_top, pad_bottom) # 移除
+
         if flag == 1:
-            output = F.upsample(output, scale_factor=2, mode='bilinear')
-            # gray = F.upsample(gray, scale_factor=2, mode='bilinear') # 移除
+            output = F.interpolate(output, scale_factor=2, mode='bilinear', align_corners=False)
 
-        # ⭐ MODIFIED: Now only return the final output tensor
-        return output, self.all_noise_guidance
-
+        return output, [conv4, conv3]
 
 class DnCNN(nn.Module):
     def __init__(self, opt=None, depth=17, n_channels=64, image_channels=1, use_bnorm=True, kernel_size=3):
@@ -1461,3 +1307,69 @@ class SemanticLoss(nn.Module):
         img_fea = fcn(img_fcn)
         target_fea = fcn(target_fcn)
         return torch.mean((self.instancenorm(img_fea) - self.instancenorm(target_fea)) ** 2)
+
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# 计算 Gram Matrix 用于纹理统计
+def gram_matrix(feat):
+    b, c, h, w = feat.size()
+    feat = feat.view(b, c, h * w)
+    G = torch.bmm(feat, feat.transpose(1, 2))  # CxC
+    return G / (c * h * w)
+
+class CrossAttention(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.query = nn.Conv2d(dim, dim // 8, kernel_size=1)
+        self.key   = nn.Conv2d(dim, dim // 8, kernel_size=1)
+        self.value = nn.Conv2d(dim, dim, kernel_size=1)
+
+    def forward(self, x, guide):
+        """
+        x: 暗图特征 (B,C,H,W)
+        guide: IR 特征 (B,C,H,W)
+        """
+        B, C, H, W = x.size()
+
+        Q = self.query(x).view(B, -1, H*W).permute(0, 2, 1)  # B, HW, C'
+        K = self.key(guide).view(B, -1, H*W)                  # B, C', HW
+        attn = torch.bmm(Q, K)                                # B, HW, HW
+        attn = F.softmax(attn, dim=-1)
+
+        V = self.value(guide).view(B, C, H*W)                  # B, C, HW
+        out = torch.bmm(V, attn.permute(0, 2, 1))               # B, C, HW
+        out = out.view(B, C, H, W)
+
+        return out
+
+class NTD(nn.Module):
+    def __init__(self, num_channels_dark, num_channels_ir):
+        super().__init__()
+        self.align_dark = nn.Sequential(
+            nn.Conv2d(num_channels_dark, num_channels_dark, 1),
+            nn.BatchNorm2d(num_channels_dark),
+            nn.ReLU(inplace=True)
+        )
+        self.align_ir = nn.Sequential(
+            nn.Conv2d(num_channels_ir, num_channels_dark, 1),  # 投影到和 dark_feat 一样通道
+            nn.BatchNorm2d(num_channels_dark),
+            nn.ReLU(inplace=True)
+        )
+        self.cross_attn = CrossAttention(num_channels_dark)
+        self.mask_conv = nn.Conv2d(num_channels_dark, num_channels_dark, 1)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, dark_feat, ir_feat):
+        dark_feat_aligned = self.align_dark(dark_feat)
+        ir_feat_aligned   = self.align_ir(ir_feat)
+
+        guided_feat = self.cross_attn(dark_feat_aligned, ir_feat_aligned)
+
+        mask = self.sigmoid(self.mask_conv(guided_feat))
+        T = mask * dark_feat
+        N = (1 - mask) * dark_feat
+        return T, N, mask
+

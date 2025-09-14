@@ -32,10 +32,21 @@ class TrainOptions(BaseOptions):
                                  help='do not save intermediate training results to [opt.checkpoints_dir]/[opt.name]/web/')
         self.parser.add_argument('--config', type=str, default='configs/unit_gta2city_folder.yaml',
                                  help='Path to the config file.')
+        self.parser.add_argument('--lambda_NTD', type=float, default=0.0,
+                                 help='weight for the NTD loss, set to >0 to enable NTD module')
+
+        # 新增 NTD 相关的损失权重
+        self.parser.add_argument('--lambda_gram', type=float, default=1.0, help='Gram Loss 的权重')
+        self.parser.add_argument('--lambda_tv', type=float, default=0.1, help='TV Loss 的权重')
+        self.parser.add_argument('--lambda_recon', type=float, default=1.0, help='重建一致性损失 (T+N=Input) 的权重')
+        self.parser.add_argument('--lambda_grad', type=float, default=1.0, help='梯度匹配损失的权重')
+        self.parser.add_argument('--lambda_flat', type=float, default=0.1, help='噪声谱平坦损失的权重')
+        self.parser.add_argument('--lambda_mask', type=float, default=1.0, help='掩码二值化损失的权重')
 
         # ⭐ NEW: 添加 lambda_noise_dark 参数
         self.parser.add_argument('--lambda_noise_dark', type=float, default=0.0,
                                  help='weight for dark area noise penalty (set to 0 to disable)')
+
 
         self.isTrain = True
         # 注意：这里不需要 return parser，因为 BaseOptions.initialize 也没有返回 parser
